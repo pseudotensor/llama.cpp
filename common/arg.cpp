@@ -1706,6 +1706,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CTX_CHECKPOINTS").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--residual-layers"}, "L0,L1,...",
+        "decoder layers whose input residual stream (the hidden state entering the layer) a /completion request can\n"
+        "return for its last prompt token with \"residual_features\": true (comma-separated layer indices, e.g. 10,16,21,26)",
+        [](common_params & params, const std::string & value) {
+            params.residual_layers.clear();
+            for (const auto & v : string_split<int>(value, ',')) {
+                if (v < 0) {
+                    throw std::invalid_argument("residual-layers must be non-negative");
+                }
+                if (std::find(params.residual_layers.begin(), params.residual_layers.end(), v) == params.residual_layers.end()) {
+                    params.residual_layers.push_back(v);
+                }
+            }
+            std::sort(params.residual_layers.begin(), params.residual_layers.end());
+        }
+    ).set_env("LLAMA_ARG_RESIDUAL_LAYERS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cms", "--checkpoint-min-step"}, "N",
         string_format("minimum spacing between context checkpoints in tokens (default: %d, 0 = no minimum)", params.checkpoint_min_step),
         [](common_params & params, int value) {

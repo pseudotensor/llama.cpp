@@ -17,6 +17,8 @@
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "base64.hpp"
+#include "../../src/llama-ext.h" // staging API: llama_set_embeddings_layer_inp / llama_get_embeddings_layer_inp (h2o residual readout)
 
 #include <algorithm>
 #include <cstddef>
@@ -305,6 +307,9 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // h2o residual readout of this task (null if not asked)
+    json residual_out;
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -396,6 +401,7 @@ struct server_slot {
         generated_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
+        residual_out = json();
 
         task_prev = std::move(task);
         task.reset();
@@ -446,6 +452,10 @@ struct server_slot {
 
     bool can_split() const {
         GGML_ASSERT(task);
+        // a two-way prompt is read in one forward pass
+        if (task->params.two_way) {
+            return false;
+        }
         // a decision over a non-causal context reads the whole prompt in one batch
         if (task->type == SERVER_TASK_TYPE_DECISION && !llama_get_causal_attn(ctx_tgt)) {
             return false;
@@ -479,6 +489,11 @@ struct server_slot {
 
         // a joint decision head reads the whole batch
         if (!task->decision.order.empty() || !other_slot.task->decision.order.empty()) {
+            return false;
+        }
+
+        // a two-way prompt is decoded alone: the attention mode is set for the whole batch
+        if (task->params.two_way || other_slot.task->params.two_way) {
             return false;
         }
 
@@ -993,6 +1008,10 @@ private:
 
     llama_context * ctx_tgt = nullptr;
 
+    // h2o two-way readout: the context's own attention mode, and whether the current batch is a two-way prompt
+    bool causal_default = true;
+    bool two_way_batch  = false;
+
     server_batch batch;
 
     llama_model   * model_dft = nullptr;
@@ -1240,6 +1259,21 @@ private:
         }
 
         n_ctx = llama_n_ctx(ctx_tgt);
+
+        causal_default = llama_get_causal_attn(ctx_tgt);
+        two_way_batch  = false;
+
+        // h2o residual readout: the residual stream entering these layers is kept for every token of a batch
+        for (const int32_t il : params_base.residual_layers) {
+            if (il < 0 || il >= llama_model_n_layer(model_tgt)) {
+                SRV_ERR("--residual-layers: layer %d is out of range (the model has %d layers)\n", il, llama_model_n_layer(model_tgt));
+                return false;
+            }
+            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) il, true);
+        }
+        if (!params_base.residual_layers.empty()) {
+            SRV_INF("residual readout: %zu layers, n_embd = %d\n", params_base.residual_layers.size(), llama_model_n_embd(model_tgt));
+        }
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
@@ -1919,6 +1953,28 @@ private:
             return false;
         }
 
+        // h2o two-way readout and residual features: /completion reads only
+        if (task.params.two_way || task.params.residual_features) {
+            if (task.type != SERVER_TASK_TYPE_COMPLETION) {
+                send_error(task, "attention_mode and residual_features apply to completion requests only", ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
+            if (task.params.residual_features && params_base.residual_layers.empty()) {
+                send_error(task, "residual_features: start the server with --residual-layers", ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
+        }
+        if (task.params.two_way) {
+            if (task.params.n_predict != 1) {
+                send_error(task, "attention_mode bidirectional is a prefill-only read: n_predict must be 1", ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
+            if (slot.can_speculate()) {
+                send_error(task, "attention_mode bidirectional: not with speculative decoding", ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
+        }
+
         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
 
         // initialize samplers
@@ -2262,6 +2318,7 @@ private:
         res->stopping_word         = slot.stopping_word;
         res->stop                  = slot.stop;
         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
+        res->residual_features     = slot.residual_out;
 
         res->verbose           = slot.task->params.verbose;
         res->stream            = slot.task->params.stream;
@@ -3295,6 +3352,12 @@ private:
             }
         }
 
+        // a two-way batch sets the attention mode for its own decode only
+        if (two_way_batch || llama_get_causal_attn(ctx_tgt) != causal_default) {
+            llama_set_causal_attn(ctx_tgt, causal_default);
+            two_way_batch = false;
+        }
+
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
@@ -3365,6 +3428,11 @@ private:
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
+        }
+
+        if (two_way_batch) {
+            llama_set_causal_attn(ctx_tgt, causal_default);
+            two_way_batch = false;
         }
     }
 
@@ -3989,6 +4057,9 @@ private:
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
 
+                    // a two-way prompt is never reused
+                    do_checkpoint = do_checkpoint && !slot.task->params.two_way;
+
                     // make a checkpoint of the parts of the memory that cannot be rolled back.
                     // checkpoints are created only if:
                     // - the model does not support partial sequence removal
@@ -3998,6 +4069,16 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
+
+                    // h2o two-way readout: the whole prompt goes in this batch, alone, and is decoded with
+                    // non-causal attention (can_split() and can_batch_with() are false for it)
+                    if (slot.task->params.two_way) {
+                        if (batch.size() != 0 || slot.prompt.n_tokens() != 0) {
+                            return; // try again with an empty batch
+                        }
+                        llama_set_causal_attn(ctx_tgt, false);
+                        two_way_batch = true;
+                    }
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
@@ -4332,6 +4413,22 @@ private:
                 }
             }
 
+            // a two-way prompt cannot be split: retry only if an idle slot was cleared
+            if (two_way_batch) {
+                if (try_clear_idle_slots()) {
+                    return false;
+                }
+                const std::string err = "two-way read: the KV cache has no room for the whole prompt";
+                for (auto & slot : slots) {
+                    if (slot.is_processing()) {
+                        send_error(slot, err);
+                        slot.release();
+                        slot.prompt_clear();
+                    }
+                }
+                throw std::runtime_error(err);
+            }
+
             // retry with half the batch size to try to find a free slot in the KV cache
             if (!try_clear_idle_slots()) {
                 n_batch /= 2;
@@ -4388,6 +4485,28 @@ private:
         }
 
         return true;
+    }
+
+    // the input residual stream of the --residual-layers at batch index tok_idx of the last decode, as float16
+    json read_residual(const server_slot & slot, int tok_idx) const {
+        const int32_t n_embd = llama_model_n_embd(model_tgt);
+        std::vector<ggml_fp16_t> data;
+        data.reserve(params_base.residual_layers.size() * (size_t) n_embd);
+        for (const int32_t il : params_base.residual_layers) {
+            const float * row = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) il) + (size_t) tok_idx * n_embd;
+            for (int32_t i = 0; i < n_embd; ++i) {
+                data.push_back(ggml_fp32_to_fp16(row[i]));
+            }
+        }
+        return json {
+            {"layers",   params_base.residual_layers},
+            {"pooling",  json::array({"last"})},
+            {"dtype",    "float16"},
+            {"dim",      n_embd},
+            {"position", slot.task->n_tokens() - 1},
+            {"two_way",  slot.task->params.two_way},
+            {"data",     base64::encode(reinterpret_cast<const char *>(data.data()), data.size() * sizeof(ggml_fp16_t))},
+        };
     }
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {
@@ -4470,6 +4589,11 @@ private:
             {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+            }
+
+            // h2o residual readout: the last prompt token's row (the context is synchronized by the sampling above)
+            if (slot.stats.n_gen == 0 && slot.task->params.residual_features) {
+                slot.residual_out = read_residual(slot, tok_idx);
             }
 
             slot.i_batch = -1;
@@ -5252,6 +5376,12 @@ static json get_res_props(const server_context_meta & meta, const common_params 
             {"audio",  meta.has_inp_audio},
         } },
         { "media_marker",                get_media_marker() },
+        { "h2o_readout",                 json {
+            {"attention_modes", json::array({"causal", "bidirectional"})},
+            {"residual_layers", params.residual_layers},
+            {"n_batch",         params.n_batch},
+            {"n_ubatch",        params.n_ubatch},
+        } },
         { "endpoint_slots",              params.endpoint_slots },
         { "endpoint_props",              params.endpoint_props },
         { "endpoint_metrics",            params.endpoint_metrics },

@@ -76,6 +76,11 @@ struct task_params {
     bool timings_per_token   = false;
     bool post_sampling_probs = false;
 
+    // h2o two-way readout: the prompt is read in one forward pass with non-causal attention (prefill-only, n_predict 1)
+    bool two_way             = false;
+    // return the input residual stream of the server's --residual-layers at the last prompt token
+    bool residual_features   = false;
+
     struct common_params_sampling sampling;
     struct common_params_speculative speculative;
 
@@ -303,7 +308,8 @@ struct server_task {
 
     // embedding and rerank tasks always process their whole prompt, their state is never reused
     bool is_stateless() const {
-        return type == SERVER_TASK_TYPE_EMBEDDING || type == SERVER_TASK_TYPE_RERANK;
+        // a two-way prompt's KV depends on its later tokens: it is never reused, nor saved
+        return type == SERVER_TASK_TYPE_EMBEDDING || type == SERVER_TASK_TYPE_RERANK || params.two_way;
     }
 };
 
@@ -385,6 +391,7 @@ struct server_task_result_cmpl_final : server_task_result {
 
     bool post_sampling_probs;
     std::vector<completion_token_output> probs_output;
+    json residual_features; // h2o residual readout, null if not asked
     std::vector<std::string>  response_fields;
 
     task_params generation_params;

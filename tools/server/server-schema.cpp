@@ -190,6 +190,22 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("post_sampling_probs", params.post_sampling_probs))
         ->set_desc("Return probabilities of top n_probs tokens after applying the sampling chain"));
 
+    add((new field_str("attention_mode"))
+        ->set_desc("\"causal\" (default) or \"bidirectional\" (alias \"two-way\"): the full-attention layers read the whole prompt non-causally in one forward pass; prefill-only (n_predict must be 1), the prompt is not cached")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            const auto mode = data.at("attention_mode").get<std::string>();
+            if (mode == "causal" || mode == "one-way") {
+                ctx.params.two_way = false;
+            } else if (mode == "bidirectional" || mode == "two-way") {
+                ctx.params.two_way = true;
+            } else {
+                throw std::invalid_argument("attention_mode must be \"causal\" or \"bidirectional\"");
+            }
+        }));
+
+    add((new field_bool("residual_features", params.residual_features))
+        ->set_desc("Return the input residual stream of the server's --residual-layers at the last prompt token (float16, base64)"));
+
     //
     // Speculative decoding params
     //
