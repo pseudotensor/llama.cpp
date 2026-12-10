@@ -405,6 +405,10 @@ struct server_slot {
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
 
+    // h2o: decision prompts, position of a context checkpoint to take at the shared prefix, -1 if none
+    int32_t decision_ckpt_pos = -1;
+    int32_t decision_ckpt_pos2 = -1; // a second one, after the first
+
     // sampling
     json json_schema;
 
@@ -473,6 +477,9 @@ struct server_slot {
 
         // clear alora start
         alora_invocation_start = -1;
+
+        decision_ckpt_pos = -1;
+        decision_ckpt_pos2 = -1;
 
         // clear multimodal state
         mbatch.reset();
@@ -4044,6 +4051,7 @@ private:
 
                         // keep track how many tokens we can reuse from the previous state
                         int n_past = 0;
+                        int h2o_n_shared_prev = 0; // h2o: tokens shared with the slot's previous prompt
 
                         // empty prompt passed -> release the slot and send empty response
                         if (input_tokens.empty()) {
@@ -4197,6 +4205,7 @@ private:
 
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
                             const int n_prefix = n_past;
+                            h2o_n_shared_prev = n_prefix;
 
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
@@ -4301,6 +4310,30 @@ private:
                             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
                             n_past--;
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
+                        }
+
+                        // h2o: checkpoint the prefix shared with the previous prompt, so the next request can restore it
+                        slot.decision_ckpt_pos = -1;
+                        if (slot.task->type == SERVER_TASK_TYPE_DECISION && !slot.task->is_child() &&
+                            params_base.n_ctx_checkpoints > 0 && getenv("LLAMA_DECISION_NO_PREFIX_CKPT") == nullptr &&
+                            (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
+                            const int32_t n_first = slot.task->decision.pos_first();
+                            slot.decision_ckpt_pos2 = -1;
+                            for (int32_t cand : {h2o_n_shared_prev, slot.task->h2o_ckpt_hint}) {
+                                const int32_t target = std::min<int32_t>(cand, slot.task->n_tokens() - 1);
+                                const bool covered = std::any_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                                        [&](const auto & c) { return c->n_tokens == target; });
+                                if (target >= 16 && target > n_past && (n_first < 0 || target <= n_first) && !covered &&
+                                    target != slot.decision_ckpt_pos) {
+                                    SLT_INF(slot, "decision prefix checkpoint planned at n_tokens = %d (n_past = %d)\n", target, n_past);
+                                    if (slot.decision_ckpt_pos < 0) {
+                                        slot.decision_ckpt_pos = target;
+                                    } else {
+                                        slot.decision_ckpt_pos2 = std::max(slot.decision_ckpt_pos, target);
+                                        slot.decision_ckpt_pos  = std::min(slot.decision_ckpt_pos, target);
+                                    }
+                                }
+                            }
                         }
 
                         slot.stats.n_prompt_cached    = n_past;
@@ -4459,6 +4492,11 @@ private:
                             break;
                         }
 
+                        // h2o: end the batch at the decision prefix checkpoint, it is taken before the next batch
+                        if (slot.decision_ckpt_pos > 0 && slot.prompt.n_tokens() == slot.decision_ckpt_pos && batch.size() > n_tokens_prev) {
+                            break;
+                        }
+
                         // the outputs of a decision are read from one batch, do not split them
                         if (slot.prompt.n_tokens() == n_decision_first && batch.size() + slot.task->n_tokens() - n_decision_first > n_batch) {
                             break;
@@ -4574,6 +4612,11 @@ private:
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                    } else if (slot.decision_ckpt_pos > 0 && n_tokens_start == slot.decision_ckpt_pos && pos_min >= 0 && !has_mtmd) {
+                        // h2o: decision prefix checkpoint
+                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                        slot.decision_ckpt_pos  = slot.decision_ckpt_pos2;
+                        slot.decision_ckpt_pos2 = -1;
                     }
                 }
 
@@ -6560,6 +6603,14 @@ void server_routes::init_routes() {
                         decision.fill_task(state, questions, question, variant, files, ctx_server.mctx, ctx_server.init_opt, task);
                         tasks.push_back(std::move(task));
                     }
+                }
+            }
+            // h2o: each task checkpoints the prefix it shares with the next one (used when they run in the same slot)
+            if (decision.can_share_prompt() && !is_packed) {
+                for (size_t i = 0; i + 1 < tasks.size(); i++) {
+                    size_t n = tasks[i].tokens.get_common_prefix(tasks[i + 1].tokens);
+                    n = std::min({n, tasks[i].tokens.size() - 1, tasks[i + 1].tokens.size() - 1});
+                    tasks[i].h2o_ckpt_hint = (int32_t) n;
                 }
             }
             if (decision.can_share_prompt()) {

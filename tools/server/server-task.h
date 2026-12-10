@@ -181,6 +181,9 @@ struct server_task {
     // if set on a parent, the children have their own prompt and only share its first n_tokens_shared tokens
     int32_t n_tokens_shared = 0;
 
+    // h2o: decision, number of first tokens shared with the next task of the same request (checkpoint hint)
+    int32_t h2o_ckpt_hint = 0;
+
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
     server_tokens tokens;
