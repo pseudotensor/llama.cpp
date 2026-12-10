@@ -1925,6 +1925,14 @@ class tinyBLAS_Q0_AVX {
         case 0x44:
             mc = 4;
             nc = 4;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+            if constexpr (std::is_same_v<TA, block_q8_0> && std::is_same_v<TB, block_q8_0>) {
+                if (k % 2 == 0 && getenv("GGML_H2O_NO_Q8VNNI") == nullptr) {
+                    gemm4x4_q8_0_vnni512(m0, m, n0, n);
+                    break;
+                }
+            }
+#endif
 #if defined(__AVX2__) && defined(__F16C__)
             gemm4xN<4>(m0, m, n0, n);
 #else
@@ -2225,6 +2233,58 @@ class tinyBLAS_Q0_AVX {
                     C[ldc * (jj + j) + (ii + i)] = hsum(Cv[j][i]);
         }
     }
+
+    #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    // h2o: Q8_0 x Q8_0 4x4 tile, two blocks per 512-bit VNNI dot (k must be even)
+    NOINLINE void gemm4x4_q8_0_vnni512(int64_t m0, int64_t m, int64_t n0, int64_t n) {
+        int64_t ytiles = (m - m0) / 4;
+        int64_t xtiles = (n - n0) / 4;
+        int64_t tiles = xtiles * ytiles;
+        int64_t duty = (tiles + nth - 1) / nth;
+        int64_t start = duty * ith;
+        int64_t end = start + duty;
+        if (end > tiles)
+            end = tiles;
+        const __m512i zero = _mm512_setzero_si512();
+        for (int64_t job = start; job < end; ++job) {
+            int64_t ii = m0 + job / xtiles * 4;
+            int64_t jj = n0 + job % xtiles * 4;
+            __m512 Cv[4][4];
+            for (int j = 0; j < 4; ++j)
+                for (int i = 0; i < 4; ++i)
+                    Cv[j][i] = _mm512_setzero_ps();
+            for (int64_t l = 0; l < k; l += 2) {
+                __m512i aabs[4];
+                __mmask64 aneg[4];
+                __m512 ad[4];
+                for (int i = 0; i < 4; ++i) {
+                    const TA * a = A + lda * (ii + i) + l;
+                    __m512i av = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)a[0].qs)),
+                                                    _mm256_loadu_si256((const __m256i *)a[1].qs), 1);
+                    aneg[i] = _mm512_movepi8_mask(av);
+                    aabs[i] = _mm512_abs_epi8(av);
+                    ad[i] = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(unhalf(a[0].d))),
+                                               _mm256_set1_ps(unhalf(a[1].d)), 1);
+                }
+                for (int j = 0; j < 4; ++j) {
+                    const TB * b = B + ldb * (jj + j) + l;
+                    __m512i bv = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)b[0].qs)),
+                                                    _mm256_loadu_si256((const __m256i *)b[1].qs), 1);
+                    __m512 bd = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(unhalf(b[0].d))),
+                                                   _mm256_set1_ps(unhalf(b[1].d)), 1);
+                    for (int i = 0; i < 4; ++i) {
+                        __m512i bs = _mm512_mask_sub_epi8(bv, aneg[i], zero, bv);
+                        __m512i dot = _mm512_dpbusd_epi32(zero, aabs[i], bs);
+                        Cv[j][i] = _mm512_fmadd_ps(_mm512_mul_ps(ad[i], bd), _mm512_cvtepi32_ps(dot), Cv[j][i]);
+                    }
+                }
+            }
+            for (int j = 0; j < 4; ++j)
+                for (int i = 0; i < 4; ++i)
+                    C[ldc * (jj + j) + (ii + i)] = _mm512_reduce_add_ps(Cv[j][i]);
+        }
+    }
+#endif
 
     inline __m256i load(const block_q8_0 *b) {
         return _mm256_loadu_si256((const __m256i *)b->qs);
