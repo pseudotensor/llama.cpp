@@ -3255,6 +3255,45 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+
+// ---- h2o: opt-in per-op wall-time profile (GGML_CPU_OP_PROFILE=<file>) ----
+#define H2O_PROF_MAX 1024
+struct h2o_prof_entry { char key[112]; double ms; long n; double flops; };
+static struct h2o_prof_entry h2o_prof[H2O_PROF_MAX];
+static int h2o_prof_n = 0;
+static int h2o_prof_on = -1;
+static const char * h2o_prof_path = NULL;
+static long h2o_prof_graphs = 0;
+static double h2o_now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; }
+static int h2o_prof_enabled(void) {
+    if (h2o_prof_on < 0) { h2o_prof_path = getenv("GGML_CPU_OP_PROFILE"); h2o_prof_on = h2o_prof_path && h2o_prof_path[0] ? 1 : 0; }
+    return h2o_prof_on;
+}
+static void h2o_prof_add(const struct ggml_tensor * node, int n_fused, double ms) {
+    char key[112]; char cls[56] = "";
+    const struct ggml_tensor * s0 = node->src[0];
+    double flops = 0;
+    if (s0 && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID)) {
+        const char * nm = s0->name; const char * q = nm;
+        if (strncmp(nm, "blk.", 4) == 0) { const char * d = strchr(nm + 4, '.'); q = d ? d + 1 : nm; }
+        snprintf(cls, sizeof cls, "%s", q);
+        flops = 2.0 * (double) s0->ne[0] * (double) s0->ne[1] * (double) node->src[1]->ne[1] * (double) node->src[1]->ne[2];
+    }
+    snprintf(key, sizeof key, "%s%s|%s|%s", ggml_op_desc(node), n_fused > 0 ? "+fused" : "", s0 ? ggml_type_name(s0->type) : "-", cls);
+    int i;
+    for (i = 0; i < h2o_prof_n; i++) if (strcmp(h2o_prof[i].key, key) == 0) break;
+    if (i == h2o_prof_n) { if (h2o_prof_n >= H2O_PROF_MAX) return; snprintf(h2o_prof[i].key, sizeof h2o_prof[i].key, "%s", key); h2o_prof_n++; }
+    h2o_prof[i].ms += ms; h2o_prof[i].n++; h2o_prof[i].flops += flops;
+}
+static void h2o_prof_dump(void) {
+    FILE * f = fopen(h2o_prof_path, "w");
+    if (!f) return;
+    fprintf(f, "#graphs\t%ld\n", h2o_prof_graphs);
+    for (int i = 0; i < h2o_prof_n; i++) fprintf(f, "%s\t%.4f\t%ld\t%.6e\n", h2o_prof[i].key, h2o_prof[i].ms, h2o_prof[i].n, h2o_prof[i].flops);
+    fclose(f);
+}
+// ---- end h2o profile ----
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3295,6 +3334,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
+        const double h2o_t0 = (state->ith == 0 && h2o_prof_enabled()) ? h2o_now_ms() : 0.0;
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
@@ -3313,6 +3353,13 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
         }
+        if (state->ith == 0 && h2o_prof_on > 0) {
+            h2o_prof_add(node, n_fused, h2o_now_ms() - h2o_t0);
+        }
+    }
+    if (state->ith == 0 && h2o_prof_on > 0) {
+        h2o_prof_graphs++;
+        h2o_prof_dump();
     }
 
 #ifdef GGML_USE_OPENMP
