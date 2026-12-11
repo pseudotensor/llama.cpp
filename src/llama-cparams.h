@@ -22,6 +22,7 @@ struct llama_cparams {
 
     int32_t  nextn_layer_offset = 0;
     int32_t  n_layer_exec = 0;    // h2o: run only the first n decoder layers (0 = all)
+    std::vector<int32_t> out_rows; // h2o: if set, the LM head computes only these vocab rows
 
     float rope_freq_base;
     float rope_freq_scale;

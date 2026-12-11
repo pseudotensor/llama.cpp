@@ -124,6 +124,7 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_n_layer_exec(int32_t n);
+    void set_output_rows(const int32_t * rows, int32_t n);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
 

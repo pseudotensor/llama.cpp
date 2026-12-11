@@ -365,6 +365,16 @@ void llm_graph_input_pos_bucket_kv::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+void llm_graph_input_out_rows::set_input(const llama_ubatch * ubatch) {
+    GGML_UNUSED(ubatch);
+    GGML_ASSERT(ids && ggml_backend_buffer_is_host(ids->buffer));
+    memcpy(ids->data, rows.data(), rows.size() * sizeof(int32_t));
+}
+
+bool llm_graph_input_out_rows::can_reuse(const llm_graph_params & params) {
+    return params.cparams.out_rows == rows;
+}
+
 void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(out_ids);
 
@@ -3066,6 +3076,24 @@ ggml_tensor * llm_graph_context::build_inp_out_ids() const {
     res->add_input(std::move(inp));
 
     return cur;
+}
+
+ggml_tensor * llm_graph_context::build_head_rows(ggml_tensor * w, ggml_tensor * cur) const {
+    const auto & rows = cparams.out_rows;
+    auto inp = std::make_unique<llm_graph_input_out_rows>(rows);
+
+    ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) rows.size());
+    ggml_set_input(ids);
+    ggml_set_name(ids, "out_rows");
+    inp->ids = ids;
+    res->add_input(std::move(inp));
+
+    ggml_tensor * w_sub = ggml_get_rows(ctx0, w, ids);                 // [n_embd, n_rows] f32
+    if (w->type == GGML_TYPE_Q8_0 && getenv("LLAMA_HEAD_PRUNE_F32") == nullptr) {
+        // re-quantize (lossless for Q8_0): the head keeps the int8-activation arithmetic of the full head
+        w_sub = ggml_cpy(ctx0, w_sub, ggml_new_tensor_2d(ctx0, GGML_TYPE_Q8_0, w_sub->ne[0], w_sub->ne[1]));
+    }
+    return ggml_mul_mat(ctx0, w_sub, cur);                             // [n_rows, n_out], scattered by llama_context
 }
 
 ggml_tensor * llm_graph_context::build_inp_mean() const {

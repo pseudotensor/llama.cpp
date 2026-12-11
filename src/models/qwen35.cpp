@@ -244,8 +244,14 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         ggml_build_forward_expand(gf, embd);
     }
 
-    // LM head
-    cur = build_lora_mm(model.output, cur);
+    // LM head (h2o: label rows only when cparams.out_rows is set)
+    // the label rows are gathered from tok_embd (tied head): the output copy sits in the repack buffer (MUL_MAT only)
+    if (!cparams.out_rows.empty() && cur->ne[1] > 0 && model.tok_embd &&
+        (model.output == model.tok_embd || strcmp(model.output->name, model.tok_embd->name) == 0)) {
+        cur = build_head_rows(model.tok_embd, cur);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;

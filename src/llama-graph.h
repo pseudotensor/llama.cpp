@@ -249,6 +249,19 @@ public:
     const llama_kv_cache_context * mctx;
 };
 
+// h2o: vocab rows of a label-only LM head
+class llm_graph_input_out_rows : public llm_graph_input_i {
+public:
+    llm_graph_input_out_rows(std::vector<int32_t> rows) : rows(std::move(rows)) {}
+    virtual ~llm_graph_input_out_rows() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * ids;  // I32 [n_rows]
+    const std::vector<int32_t> rows;
+};
+
 class llm_graph_input_out_ids : public llm_graph_input_i {
 public:
     llm_graph_input_out_ids(
@@ -1348,6 +1361,8 @@ struct llm_graph_context {
     ggml_tensor * build_rope_indexer(ggml_tensor * cur, ggml_tensor * pos, int il) const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;
+    // h2o: LM head on the rows of cparams.out_rows only: [n_rows, n_out] (llama_context scatters it into -inf logits)
+    ggml_tensor * build_head_rows(ggml_tensor * w, ggml_tensor * cur) const;
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
     ggml_tensor * build_inp_moe_ids(int64_t n_used, int64_t n_rows) const;

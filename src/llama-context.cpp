@@ -1722,6 +1722,24 @@ void llama_context::set_n_layer_exec(int32_t n) {
     cparams.n_layer_exec = n;
 }
 
+void llama_context::set_output_rows(const int32_t * rows, int32_t n) {
+    std::vector<int32_t> v;
+    if (rows && n > 0) {
+        const int32_t n_vocab = (int32_t) model.vocab.n_tokens();
+        for (int32_t i = 0; i < n; i++) {
+            GGML_ASSERT(rows[i] >= 0 && rows[i] < n_vocab);
+        }
+        v.assign(rows, rows + n);
+    }
+    if (v != cparams.out_rows) {
+        for (auto & res : gf_res_prev) {
+            res->reset();
+        }
+        gf_res_prev_active = nullptr;
+        cparams.out_rows = std::move(v);
+    }
+}
+
 void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
@@ -2491,7 +2509,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                const auto & rows = cparams.out_rows;
+                if (!rows.empty() && t_logits->ne[0] == (int64_t) rows.size() && t_logits->ne[1] == n_outputs) {
+                    // h2o: label-row head, scatter into -inf logits
+                    std::vector<float> sub(rows.size() * n_outputs);
+                    ggml_backend_tensor_get(t_logits, sub.data(), 0, sub.size() * sizeof(float));
+                    std::fill(logits_out, logits_out + (size_t) n_outputs * n_vocab, -INFINITY);
+                    for (int64_t o = 0; o < n_outputs; o++) {
+                        for (size_t j = 0; j < rows.size(); j++) {
+                            logits_out[o * n_vocab + rows[j]] = sub[o * rows.size() + j];
+                        }
+                    }
+                } else {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                }
             }
         }
 
@@ -4839,6 +4870,10 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_n_layer_exec(llama_context * ctx, int32_t n_layer) {
     ctx->set_n_layer_exec(n_layer);
+}
+
+void llama_set_output_rows(llama_context * ctx, const int32_t * rows, int32_t n) {
+    ctx->set_output_rows(rows, n);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {

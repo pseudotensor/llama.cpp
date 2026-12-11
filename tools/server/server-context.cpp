@@ -3644,6 +3644,33 @@ private:
 
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
             llama_set_n_layer_exec(ctx_tgt, slot_batched->task ? slot_batched->task->h2o_depth : 0);
+
+            // h2o: label-row LM head for batches of label decisions only
+            {
+                static const bool h2o_prune = getenv("LLAMA_DECISION_HEAD_PRUNE") && atoi(getenv("LLAMA_DECISION_HEAD_PRUNE")) == 1;
+                std::vector<int32_t> rows;
+                bool ok = h2o_prune;
+                for (auto & s : slots) {
+                    if (!ok) {
+                        break;
+                    }
+                    if (!s.task || (s.state != SLOT_STATE_PROCESSING_PROMPT && s.state != SLOT_STATE_DONE_PROMPT && s.state != SLOT_STATE_GENERATING)) {
+                        continue;
+                    }
+                    if (s.task->type != SERVER_TASK_TYPE_DECISION || s.task->decision.labels.empty()) {
+                        ok = false;
+                        break;
+                    }
+                    rows.insert(rows.end(), s.task->decision.labels.begin(), s.task->decision.labels.end());
+                }
+                std::sort(rows.begin(), rows.end());
+                rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+                if (ok && !rows.empty()) {
+                    llama_set_output_rows(ctx_tgt, rows.data(), (int32_t) rows.size());
+                } else {
+                    llama_set_output_rows(ctx_tgt, nullptr, 0);
+                }
+            }
         }
 
         int32_t off_next = 0;
