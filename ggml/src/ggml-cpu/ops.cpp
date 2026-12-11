@@ -10118,8 +10118,26 @@ static void ggml_compute_forward_ssm_conv_f32(
             float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
 
             // TODO: transpose the output for smaller strides for big batches?
+            int i1_start = 0;
+#if defined(__AVX512F__)
+            // h2o: 16 rows at a time
+            static const bool h2o_conv_off = getenv("GGML_H2O_NO_CONV_FAST") != nullptr;
+            if (!h2o_conv_off && nc <= 8 && (int64_t) ncs * 15 < INT32_MAX / 4) {
+                const __m512i idx_s = _mm512_mullo_epi32(_mm512_set_epi32(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0), _mm512_set1_epi32(ncs));
+                const __m512i idx_c = _mm512_mullo_epi32(_mm512_set_epi32(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0), _mm512_set1_epi32(nc));
+                for (; i1_start + 16 <= ir; i1_start += 16) {
+                    __m512 sum = _mm512_setzero_ps();
+                    for (int i0 = 0; i0 < nc; ++i0) {
+                        const __m512 vs = _mm512_i32gather_ps(idx_s, s + i0 + i1_start*ncs, 4);
+                        const __m512 vc = _mm512_i32gather_ps(idx_c, c + i0 + i1_start*nc, 4);
+                        sum = _mm512_fmadd_ps(vs, vc, sum);
+                    }
+                    _mm512_storeu_ps(x + i1_start, sum);
+                }
+            }
+#endif
             // d_inner
-            for (int i1 = 0; i1 < ir; ++i1) {
+            for (int i1 = i1_start; i1 < ir; ++i1) {
                 // rowwise dot product
                 // NOTE: not using ggml_vec_dot_f32, because its sum is in double precision
                 float sumf = 0.0f;
@@ -11498,9 +11516,120 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 }
 
 
+#if defined(__AVX512F__)
+// h2o: see the header of patch_gdn.py
+static bool h2o_gdn_fast_ok(const ggml_tensor * dst) {
+    static const bool off = getenv("GGML_H2O_NO_GDN_FAST") != nullptr;
+    const ggml_tensor * v = dst->src[2];
+    return !off && dst->src[6] == nullptr && dst->src[2]->ne[2] > 0 && dst->src[3]->ne[0] == 1 && v->ne[0] % 32 == 0 && v->ne[0] <= 256 &&
+           dst->src[0]->nb[0] == sizeof(float) && dst->src[1]->nb[0] == sizeof(float) && v->nb[0] == sizeof(float);
+}
+
+static void h2o_gdn_fast(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src_q = dst->src[0];
+    const ggml_tensor * src_k = dst->src[1];
+    const ggml_tensor * src_v = dst->src[2];
+    const ggml_tensor * src_g = dst->src[3];
+    const ggml_tensor * src_beta  = dst->src[4];
+    const ggml_tensor * src_state = dst->src[5];
+
+    const int64_t S_v = src_v->ne[0], H = src_v->ne[1], n_tokens = src_v->ne[2], n_seqs = src_v->ne[3];
+    const int64_t neq1 = src_q->ne[1], nek1 = src_k->ne[1];
+    const int64_t rq3 = n_seqs / src_q->ne[3], rk3 = n_seqs / src_k->ne[3];
+    const int64_t K = ggml_get_op_params_i32(dst, 0);
+    const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
+    const int64_t attn_score_elems    = S_v * H * n_tokens * n_seqs;
+    const int64_t state_size_per_snap = S_v * S_v * H * n_seqs;
+    float * attn_out_base  = (float *) dst->data;
+    float * state_out_base = (float *) dst->data + attn_score_elems;
+    const float scale = 1.0f / sqrtf((float) S_v);
+
+    const int64_t nblk = S_v / 32;
+    const int64_t nunits = H * n_seqs * nblk;
+    const int ith = params->ith, nth = params->nth;
+
+    alignas(64) float L[256 * 32];   // L[i][jj] = S[i][j0+jj] = M[j0+jj][i]
+
+    if (ith == 0) {
+        ggml_threadpool_chunk_set(params->threadpool, nth);
+    }
+    ggml_barrier(params->threadpool);
+
+    int64_t u = ith;
+    while (u < nunits) {
+        const int64_t blk = u % nblk, hs = u / nblk;
+        const int64_t iv1 = hs % H, iv3 = hs / H;
+        const int64_t iq1 = iv1 % neq1, ik1 = iv1 % nek1, iq3 = iv3 / rq3, ik3 = iv3 / rk3;
+        const int64_t j0 = blk * 32;
+
+        const float * s_in = (const float *) src_state->data + iv3 * state_seq_stride + iv1 * S_v * S_v;
+        for (int64_t jj = 0; jj < 32; jj++) {
+            const float * row = s_in + (j0 + jj) * S_v;
+            for (int64_t i = 0; i < S_v; i++) {
+                L[i * 32 + jj] = row[i];
+            }
+        }
+
+        float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v + j0;
+        for (int64_t t = 0; t < n_tokens; t++) {
+            const float * q_d = (const float *) ((const char *) src_q->data + iq3 * src_q->nb[3] + t * src_q->nb[2] + iq1 * src_q->nb[1]);
+            const float * k_d = (const float *) ((const char *) src_k->data + ik3 * src_k->nb[3] + t * src_k->nb[2] + ik1 * src_k->nb[1]);
+            const float * v_d = (const float *) ((const char *) src_v->data + iv3 * src_v->nb[3] + t * src_v->nb[2] + iv1 * src_v->nb[1]);
+            const float beta = *(const float *) ((const char *) src_beta->data + iv3 * src_beta->nb[3] + t * src_beta->nb[2] + iv1 * src_beta->nb[1]);
+            const float g    = expf(*(const float *) ((const char *) src_g->data + iv3 * src_g->nb[3] + t * src_g->nb[2] + iv1 * src_g->nb[1]));
+
+            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), b0 = _mm512_setzero_ps(), b1 = _mm512_setzero_ps();
+            __m512 kq = _mm512_setzero_ps();
+            for (int64_t i = 0; i < S_v; i++) {
+                const __m512 l0 = _mm512_load_ps(L + i * 32), l1 = _mm512_load_ps(L + i * 32 + 16);
+                const __m512 ki = _mm512_set1_ps(k_d[i]), qi = _mm512_set1_ps(q_d[i]);
+                a0 = _mm512_fmadd_ps(ki, l0, a0); a1 = _mm512_fmadd_ps(ki, l1, a1);
+                b0 = _mm512_fmadd_ps(qi, l0, b0); b1 = _mm512_fmadd_ps(qi, l1, b1);
+            }
+            for (int64_t i = 0; i < S_v; i += 16) {
+                kq = _mm512_fmadd_ps(_mm512_loadu_ps(k_d + i), _mm512_loadu_ps(q_d + i), kq);
+            }
+            const __m512 vg = _mm512_set1_ps(g), vb = _mm512_set1_ps(beta);
+            const __m512 vkq = _mm512_set1_ps(_mm512_reduce_add_ps(kq));
+            // decayed state: a, b scale by g
+            const __m512 d0 = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(v_d + j0),      _mm512_mul_ps(vg, a0)), vb);
+            const __m512 d1 = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(v_d + j0 + 16), _mm512_mul_ps(vg, a1)), vb);
+            const __m512 vs = _mm512_set1_ps(scale);
+            _mm512_storeu_ps(attn_data,      _mm512_mul_ps(_mm512_fmadd_ps(d0, vkq, _mm512_mul_ps(vg, b0)), vs));
+            _mm512_storeu_ps(attn_data + 16, _mm512_mul_ps(_mm512_fmadd_ps(d1, vkq, _mm512_mul_ps(vg, b1)), vs));
+            attn_data += S_v * H;
+
+            for (int64_t i = 0; i < S_v; i++) {
+                const __m512 ki = _mm512_set1_ps(k_d[i]);
+                _mm512_store_ps(L + i * 32,      _mm512_fmadd_ps(_mm512_load_ps(L + i * 32),      vg, _mm512_mul_ps(ki, d0)));
+                _mm512_store_ps(L + i * 32 + 16, _mm512_fmadd_ps(_mm512_load_ps(L + i * 32 + 16), vg, _mm512_mul_ps(ki, d1)));
+            }
+
+            const int64_t slot = n_tokens - 1 - t;
+            if (slot >= 0 && slot < K) {
+                float * so = state_out_base + slot * state_size_per_snap + (iv3 * H + iv1) * S_v * S_v;
+                for (int64_t jj = 0; jj < 32; jj++) {
+                    float * row = so + (j0 + jj) * S_v;
+                    for (int64_t i = 0; i < S_v; i++) {
+                        row[i] = L[i * 32 + jj];
+                    }
+                }
+            }
+        }
+        u = ggml_threadpool_chunk_add(params->threadpool, 1);
+    }
+}
+#endif
+
 static void ggml_compute_forward_gated_delta_net_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+#if defined(__AVX512F__)
+    if (h2o_gdn_fast_ok(dst)) {
+        h2o_gdn_fast(params, dst);
+        return;
+    }
+#endif
 
     ggml_tensor * V = dst->src[2];
     int64_t nr = V->ne[1] * V->ne[3];
