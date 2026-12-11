@@ -4931,19 +4931,32 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
-// ---- h2o: Q8_0 x Q8_0 with 16-row interleaved unsigned weights (AVX512-VNNI) ----
+// ---- h2o r16: 16-row interleaved unsigned-weight tiles for Q8_0/Q4_0/Q4_K/Q5_K/Q6_K (AVX512-VNNI) ----
 static bool h2o_q8r16_enabled() {
     static const bool v = [] { const char * e = getenv("GGML_H2O_Q8R16"); return !(e && e[0] == '0'); }();
     return v;
 }
+static bool h2o_r16_type_on(const char * name) {
+    const char * e = getenv("GGML_H2O_R16_TYPES");
+    if (!e) {
+        return true;
+    }
+    return strstr(e, name) != nullptr;
+}
 
-struct h2o_q8_act_block { float d; int32_t bias; int8_t qs[QK8_0]; }; // bias = 128 * sum(qs)
-static_assert(sizeof(h2o_q8_act_block) == 40, "h2o_q8_act_block size");
+struct h2o_act_block { float d; float ds; int32_t bias; int32_t bias_lo; int8_t qs[QK8_0]; }; // ds=d*sum, bias=128*sum, bias_lo=128*sum(first 16)
+static_assert(sizeof(h2o_act_block) == 48, "h2o_act_block size");
 
 static constexpr int64_t H2O_R16 = 16;
-static constexpr size_t  H2O_R16_BLOCK = H2O_R16 * sizeof(block_q8_0); // 16 fp16 scales + 16*32 u8 = 544 bytes
 
-static void h2o_q8_quantize_row(const float * GGML_RESTRICT x, h2o_q8_act_block * GGML_RESTRICT y, int64_t nb) {
+template <bool OFF, bool HALF> struct h2o_r16_layout {
+    static constexpr size_t n_scale = HALF ? 2 * H2O_R16 : H2O_R16;
+    static constexpr size_t bytes   = 4 * n_scale + (OFF ? 4 * H2O_R16 : 0) + H2O_R16 * QK8_0;
+    static constexpr size_t off_o   = 4 * n_scale;
+    static constexpr size_t off_q   = 4 * n_scale + (OFF ? 4 * H2O_R16 : 0);
+};
+
+static void h2o_act_quantize_row(const float * GGML_RESTRICT x, h2o_act_block * GGML_RESTRICT y, int64_t nb) {
     for (int64_t b = 0; b < nb; b++) {
         const __m512 v0 = _mm512_loadu_ps(x + b * QK8_0);
         const __m512 v1 = _mm512_loadu_ps(x + b * QK8_0 + 16);
@@ -4955,32 +4968,56 @@ static void h2o_q8_quantize_row(const float * GGML_RESTRICT x, h2o_q8_act_block 
         const __m512i i1 = _mm512_cvtps_epi32(_mm512_roundscale_ps(_mm512_mul_ps(v1, vid), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
         _mm_storeu_si128((__m128i *) y[b].qs,        _mm512_cvtsepi32_epi8(i0));
         _mm_storeu_si128((__m128i *) (y[b].qs + 16), _mm512_cvtsepi32_epi8(i1));
-        y[b].bias = 128 * _mm512_reduce_add_epi32(_mm512_add_epi32(i0, i1));
-        y[b].d    = GGML_CPU_FP16_TO_FP32(GGML_CPU_FP32_TO_FP16(d)); // the activation scale is fp16, as in Q8_0
+        const int32_t s0 = _mm512_reduce_add_epi32(i0);
+        const int32_t s1 = _mm512_reduce_add_epi32(i1);
+        y[b].d       = GGML_CPU_FP16_TO_FP32(GGML_CPU_FP32_TO_FP16(d));
+        y[b].ds      = y[b].d * (float) (s0 + s1);
+        y[b].bias    = 128 * (s0 + s1);
+        y[b].bias_lo = 128 * s0;
     }
 }
 
-template <int NC>
-static inline void h2o_q8r16_tile(int64_t nb, const uint8_t * GGML_RESTRICT w, const h2o_q8_act_block * const * a, float * const * out) {
+template <bool OFF, bool HALF, int NC>
+static inline void h2o_r16_tile(int64_t nb, const uint8_t * GGML_RESTRICT w, const h2o_act_block * const * a, float * const * out) {
+    using L = h2o_r16_layout<OFF, HALF>;
     __m512 acc[NC];
     for (int c = 0; c < NC; c++) {
         acc[c] = _mm512_setzero_ps();
     }
     for (int64_t b = 0; b < nb; b++) {
-        const uint8_t * o = w + b * H2O_R16_BLOCK;
-        const __m512 dw = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) o));
+        const uint8_t * o = w + b * L::bytes;
+        const __m512 s0 = _mm512_loadu_ps((const float *) o);
+        const __m512 s1 = HALF ? _mm512_loadu_ps((const float *) o + 16) : s0;
+        const __m512 vo = OFF ? _mm512_loadu_ps((const float *) (o + L::off_o)) : _mm512_setzero_ps();
         __m512i W[8];
         for (int g = 0; g < 8; g++) {
-            W[g] = _mm512_loadu_si512((const void *) (o + 32 + g * 64));
+            W[g] = _mm512_loadu_si512((const void *) (o + L::off_q + g * 64));
         }
         for (int c = 0; c < NC; c++) {
-            const h2o_q8_act_block * ab = a[c] + b;
+            const h2o_act_block * ab = a[c] + b;
             const int32_t * aq = (const int32_t *) ab->qs;
-            __m512i sum = _mm512_set1_epi32(-ab->bias);
-            for (int g = 0; g < 8; g++) {
-                sum = _mm512_dpbusd_epi32(sum, W[g], _mm512_set1_epi32(aq[g]));
+            const __m512 vd = _mm512_set1_ps(ab->d);
+            if (HALF) {
+                __m512i lo = _mm512_set1_epi32(-ab->bias_lo);
+                __m512i hi = _mm512_set1_epi32(ab->bias_lo - ab->bias);
+                for (int g = 0; g < 4; g++) {
+                    lo = _mm512_dpbusd_epi32(lo, W[g], _mm512_set1_epi32(aq[g]));
+                }
+                for (int g = 4; g < 8; g++) {
+                    hi = _mm512_dpbusd_epi32(hi, W[g], _mm512_set1_epi32(aq[g]));
+                }
+                const __m512 t = _mm512_fmadd_ps(s0, _mm512_cvtepi32_ps(lo), _mm512_mul_ps(s1, _mm512_cvtepi32_ps(hi)));
+                acc[c] = _mm512_fmadd_ps(vd, t, acc[c]);
+            } else {
+                __m512i sum = _mm512_set1_epi32(-ab->bias);
+                for (int g = 0; g < 8; g++) {
+                    sum = _mm512_dpbusd_epi32(sum, W[g], _mm512_set1_epi32(aq[g]));
+                }
+                acc[c] = _mm512_fmadd_ps(_mm512_mul_ps(s0, vd), _mm512_cvtepi32_ps(sum), acc[c]);
+                if (OFF) {
+                    acc[c] = _mm512_fmadd_ps(vo, _mm512_set1_ps(ab->ds), acc[c]);
+                }
             }
-            acc[c] = _mm512_fmadd_ps(_mm512_mul_ps(dw, _mm512_set1_ps(ab->d)), _mm512_cvtepi32_ps(sum), acc[c]);
         }
     }
     for (int c = 0; c < NC; c++) {
@@ -4988,12 +5025,71 @@ static inline void h2o_q8r16_tile(int64_t nb, const uint8_t * GGML_RESTRICT w, c
     }
 }
 
-class q8_0_r16_traits : public tensor_traits_base {
+// decode one 32-element block of a source row into u8 (value = s*(u-128) + o) and its scales
+static void h2o_decode_block(ggml_type type, const void * row, int64_t b, uint8_t * u, float * s, float * o) {
+    switch (type) {
+        case GGML_TYPE_Q8_0: {
+            const block_q8_0 & x = ((const block_q8_0 *) row)[b];
+            s[0] = GGML_CPU_FP16_TO_FP32(x.d); s[1] = s[0]; *o = 0.0f;
+            for (int j = 0; j < 32; j++) { u[j] = (uint8_t) (x.qs[j] + 128); }
+        } break;
+        case GGML_TYPE_Q4_0: {
+            const block_q4_0 & x = ((const block_q4_0 *) row)[b];
+            s[0] = GGML_CPU_FP16_TO_FP32(x.d); s[1] = s[0]; *o = 0.0f;
+            for (int j = 0; j < 16; j++) {
+                u[j]      = (uint8_t) ((x.qs[j] & 0x0F) - 8 + 128);
+                u[j + 16] = (uint8_t) ((x.qs[j] >> 4) - 8 + 128);
+            }
+        } break;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K: {
+            const int64_t ib = b / 8, sub = b % 8;    // super-block, 32-sub-block
+            const int pair = sub / 2, hiq = sub % 2;
+            const uint8_t * scales; const uint8_t * ql; const uint8_t * qh = nullptr; float d, dmin;
+            if (type == GGML_TYPE_Q4_K) {
+                const block_q4_K & x = ((const block_q4_K *) row)[ib];
+                scales = x.scales; ql = x.qs + 32 * pair; ggml_half hd[2]; memcpy(hd, &x, sizeof(hd)); d = GGML_CPU_FP16_TO_FP32(hd[0]); dmin = GGML_CPU_FP16_TO_FP32(hd[1]);
+            } else {
+                const block_q5_K & x = ((const block_q5_K *) row)[ib];
+                scales = x.scales; ql = x.qs + 32 * pair; qh = x.qh; ggml_half hd[2]; memcpy(hd, &x, sizeof(hd)); d = GGML_CPU_FP16_TO_FP32(hd[0]); dmin = GGML_CPU_FP16_TO_FP32(hd[1]);
+            }
+            const int j = (int) sub;
+            uint8_t sc, m;
+            if (j < 4) { sc = scales[j] & 63; m = scales[j + 4] & 63; }
+            else { sc = (scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4); m = (scales[j + 4] >> 4) | ((scales[j - 0] >> 6) << 4); }
+            s[0] = d * sc; s[1] = s[0]; *o = -(dmin * m);
+            const uint8_t hb = (uint8_t) (1u << (2 * pair + hiq));
+            for (int l = 0; l < 32; l++) {
+                int q = hiq ? (ql[l] >> 4) : (ql[l] & 0x0F);
+                if (qh && (qh[l] & hb)) { q += 16; }
+                u[l] = (uint8_t) (q + 128);
+            }
+        } break;
+        case GGML_TYPE_Q6_K: {
+            const int64_t ib = b / 8, sub = b % 8;
+            const block_q6_K & x = ((const block_q6_K *) row)[ib];
+            const float d = GGML_CPU_FP16_TO_FP32(x.d);
+            const int n = (int) sub / 4, k = (int) sub % 4;   // 128-chunk, quarter within it
+            const uint8_t * ql = x.ql + 64 * n; const uint8_t * qh = x.qh + 32 * n; const int8_t * sc = x.scales + 8 * n;
+            s[0] = d * sc[2 * k]; s[1] = d * sc[2 * k + 1]; *o = 0.0f;
+            for (int l = 0; l < 32; l++) {
+                const uint8_t lo = (k & 1) ? ql[l + 32] : ql[l];
+                const int q = ((k & 2) ? (lo >> 4) : (lo & 0xF)) | (((qh[l] >> (2 * k)) & 3) << 4);
+                u[l] = (uint8_t) (q - 32 + 128);
+            }
+        } break;
+        default: GGML_ABORT("h2o r16: bad type");
+    }
+}
+
+template <bool OFF, bool HALF> class h2o_r16_traits : public tensor_traits_base {
+    using L = h2o_r16_layout<OFF, HALF>;
+
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
         }
-        size = (size_t) (op->src[1]->ne[0] / QK8_0) * sizeof(h2o_q8_act_block) * ggml_nrows(op->src[1]);
+        size = (size_t) (op->src[1]->ne[0] / QK8_0) * sizeof(h2o_act_block) * ggml_nrows(op->src[1]);
         return true;
     }
 
@@ -5022,11 +5118,11 @@ class q8_0_r16_traits : public tensor_traits_base {
 
         const int64_t nb  = ne00 / QK8_0;
         const int64_t nr1 = ne11 * ne12 * ne13;
-        h2o_q8_act_block * act = (h2o_q8_act_block *) params->wdata;
+        h2o_act_block * act = (h2o_act_block *) params->wdata;
 
         for (int64_t i = ith; i < nr1; i += nth) {
             const int64_t i11 = i % ne11, i12 = (i / ne11) % ne12, i13 = i / (ne11 * ne12);
-            h2o_q8_quantize_row((const float *) ((const char *) src1->data + i11 * nb11 + i12 * nb12 + i13 * nb13), act + i * nb, nb);
+            h2o_act_quantize_row((const float *) ((const char *) src1->data + i11 * nb11 + i12 * nb12 + i13 * nb13), act + i * nb, nb);
         }
 
         const int64_t nrg = ne01 / H2O_R16;
@@ -5045,7 +5141,7 @@ class q8_0_r16_traits : public tensor_traits_base {
             const int64_t rg1 = std::min(nrg, rg0 + rg_per_chunk);
             for (int64_t c0 = 0; c0 < nr1; c0 += 8) {
                 const int nc = (int) std::min<int64_t>(8, nr1 - c0);
-                const h2o_q8_act_block * a[8];
+                const h2o_act_block * a[8];
                 char * drow[8];
                 for (int c = 0; c < nc; c++) {
                     const int64_t i = c0 + c;
@@ -5054,20 +5150,20 @@ class q8_0_r16_traits : public tensor_traits_base {
                     drow[c] = (char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3;
                 }
                 for (int64_t rg = rg0; rg < rg1; rg++) {
-                    const uint8_t * w = w0 + rg * nb * H2O_R16_BLOCK;
+                    const uint8_t * w = w0 + rg * nb * L::bytes;
                     float * out[8];
                     for (int c = 0; c < nc; c++) {
                         out[c] = (float *) drow[c] + rg * H2O_R16;
                     }
                     switch (nc) {
-                        case 8: h2o_q8r16_tile<8>(nb, w, a, out); break;
-                        case 7: h2o_q8r16_tile<7>(nb, w, a, out); break;
-                        case 6: h2o_q8r16_tile<6>(nb, w, a, out); break;
-                        case 5: h2o_q8r16_tile<5>(nb, w, a, out); break;
-                        case 4: h2o_q8r16_tile<4>(nb, w, a, out); break;
-                        case 3: h2o_q8r16_tile<3>(nb, w, a, out); break;
-                        case 2: h2o_q8r16_tile<2>(nb, w, a, out); break;
-                        default: h2o_q8r16_tile<1>(nb, w, a, out); break;
+                        case 8: h2o_r16_tile<OFF, HALF, 8>(nb, w, a, out); break;
+                        case 7: h2o_r16_tile<OFF, HALF, 7>(nb, w, a, out); break;
+                        case 6: h2o_r16_tile<OFF, HALF, 6>(nb, w, a, out); break;
+                        case 5: h2o_r16_tile<OFF, HALF, 5>(nb, w, a, out); break;
+                        case 4: h2o_r16_tile<OFF, HALF, 4>(nb, w, a, out); break;
+                        case 3: h2o_r16_tile<OFF, HALF, 3>(nb, w, a, out); break;
+                        case 2: h2o_r16_tile<OFF, HALF, 2>(nb, w, a, out); break;
+                        default: h2o_r16_tile<OFF, HALF, 1>(nb, w, a, out); break;
                     }
                 }
             }
@@ -5075,27 +5171,35 @@ class q8_0_r16_traits : public tensor_traits_base {
         }
     }
 
+  public:
+    static size_t alloc_size(const ggml_tensor * t) {
+        return (size_t) (ggml_nrows(t) / H2O_R16) * (size_t) (t->ne[0] / QK8_0) * L::bytes;
+    }
+
     int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
-        GGML_ASSERT(t->type == GGML_TYPE_Q8_0);
         const int64_t nb = t->ne[0] / QK8_0;
         const int64_t nrows = ggml_nrows(t);
-        if (t->ne[0] % QK8_0 != 0 || nrows % H2O_R16 != 0 || data_size != (size_t) nrows * nb * sizeof(block_q8_0)) {
+        const size_t row_size = ggml_row_size(t->type, t->ne[0]);
+        if (t->ne[0] % QK8_0 != 0 || nrows % H2O_R16 != 0 || data_size != (size_t) nrows * row_size) {
             return -1;
         }
-        GGML_LOG_DEBUG("%s: repack tensor %s with q8_0 r16 (h2o)\n", __func__, t->name);
-        const block_q8_0 * src = (const block_q8_0 *) data;
+        GGML_LOG_DEBUG("%s: repack tensor %s (%s) with h2o r16\n", __func__, t->name, ggml_type_name(t->type));
         uint8_t * dst = (uint8_t *) t->data;
+        uint8_t u[32]; float sc[2]; float of;
         for (int64_t rg = 0; rg < nrows / H2O_R16; rg++) {
             for (int64_t b = 0; b < nb; b++) {
-                uint8_t * o = dst + (rg * nb + b) * H2O_R16_BLOCK;
-                ggml_half * d = (ggml_half *) o;
-                uint8_t * q = o + H2O_R16 * sizeof(ggml_half);
+                uint8_t * o = dst + (rg * nb + b) * L::bytes;
+                float * vs = (float *) o;
+                float * vo = (float *) (o + L::off_o);
+                uint8_t * q = o + L::off_q;
                 for (int r = 0; r < H2O_R16; r++) {
-                    const block_q8_0 & x = src[(rg * H2O_R16 + r) * nb + b];
-                    d[r] = x.d;
+                    h2o_decode_block(t->type, (const char *) data + (rg * H2O_R16 + r) * row_size, b, u, sc, &of);
+                    vs[r] = sc[0];
+                    if (HALF) { vs[H2O_R16 + r] = sc[1]; }
+                    if (OFF) { vo[r] = of; }
                     for (int g = 0; g < 8; g++) {
                         for (int j = 0; j < 4; j++) {
-                            q[g * 64 + r * 4 + j] = (uint8_t) ((int) x.qs[g * 4 + j] + 128);
+                            q[g * 64 + r * 4 + j] = u[g * 4 + j];
                         }
                     }
                 }
@@ -5104,11 +5208,41 @@ class q8_0_r16_traits : public tensor_traits_base {
         return 0;
     }
 };
+
+static const ggml::cpu::tensor_traits * h2o_r16_select(const struct ggml_tensor * cur) {
+    static const h2o_r16_traits<false, false> plain;
+    static const h2o_r16_traits<true,  false> offs;
+    static const h2o_r16_traits<false, true>  half;
+    if (!h2o_q8r16_enabled() || ggml_n_dims(cur) != 2 || cur->ne[0] % 256 != 0 || cur->ne[1] % H2O_R16 != 0) {
+        return nullptr;
+    }
+    switch (cur->type) {
+        case GGML_TYPE_Q8_0: return h2o_r16_type_on("q8_0") ? &plain : nullptr;
+        case GGML_TYPE_Q4_0: return h2o_r16_type_on("q4_0") ? &plain : nullptr;
+        case GGML_TYPE_Q4_K: return h2o_r16_type_on("q4_k") ? &offs : nullptr;
+        case GGML_TYPE_Q5_K: return h2o_r16_type_on("q5_k") ? &offs : nullptr;
+        case GGML_TYPE_Q6_K: return h2o_r16_type_on("q6_k") ? &half : nullptr;
+        default: return nullptr;
+    }
+}
+
+static size_t h2o_r16_alloc_size(const struct ggml_tensor * t) {
+    switch (t->type) {
+        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: return h2o_r16_traits<true, false>::alloc_size(t);
+        case GGML_TYPE_Q6_K: return h2o_r16_traits<false, true>::alloc_size(t);
+        default: return h2o_r16_traits<false, false>::alloc_size(t);
+    }
+}
 #endif // AVX512 VNNI
 
 }  // namespace ggml::cpu::repack
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    if (const auto * h = ggml::cpu::repack::h2o_r16_select(cur)) {
+        return h;
+    }
+#endif
     // instance for Q1_0
     static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
@@ -5298,12 +5432,6 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             }
         }
     } else if (cur->type == GGML_TYPE_Q8_0) {
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
-        static const ggml::cpu::repack::q8_0_r16_traits h2o_q8_0_r16;
-        if (ggml::cpu::repack::h2o_q8r16_enabled() && ggml_n_dims(cur) == 2 && cur->ne[0] % QK8_0 == 0 && cur->ne[1] % 16 == 0) {
-            return &h2o_q8_0_r16;
-        }
-#endif
         if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
             if (cur->ne[1] % 4 == 0) {
                 return &q8_0_4x8_q8_0;
@@ -5445,6 +5573,16 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
 };
 }  // namespace ggml::cpu::repack
 
+static size_t ggml_backend_cpu_repack_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    if (ggml::cpu::repack::h2o_r16_select(tensor)) {
+        return ggml::cpu::repack::h2o_r16_alloc_size(tensor);
+    }
+#endif
+    return ggml_nbytes(tensor);
+    GGML_UNUSED(buft);
+}
+
 ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
     static struct ggml_backend_buffer_type ggml_backend_cpu_buffer_type_repack = {
         /* .iface    = */ {
@@ -5453,7 +5591,7 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
                            /* .alloc_buffer_n       = */ nullptr,
                            /* .get_alignment        = */ ggml_backend_cpu_repack_buffer_type_get_alignment,
                            /* .get_max_size         = */ nullptr,  // defaults to SIZE_MAX
-                           /* .get_alloc_size       = */ nullptr,  // defaults to ggml_nbytes
+                           /* .get_alloc_size       = */ ggml_backend_cpu_repack_buffer_type_get_alloc_size,
                            /* .get_alloc_size_n     = */ NULL,
                            /* .is_host              = */ nullptr,
                            },
