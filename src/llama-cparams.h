@@ -21,6 +21,7 @@ struct llama_cparams {
     int32_t  n_threads_batch; // number of threads to use for batch processing
 
     int32_t  nextn_layer_offset = 0;
+    int32_t  n_layer_exec = 0;    // h2o: run only the first n decoder layers (0 = all)
 
     float rope_freq_base;
     float rope_freq_scale;

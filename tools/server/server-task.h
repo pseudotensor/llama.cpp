@@ -183,6 +183,8 @@ struct server_task {
 
     // h2o: decision, number of first tokens shared with the next task of the same request (checkpoint hint)
     int32_t h2o_ckpt_hint = 0;
+    // h2o: decoder layers to run (elastic exit), 0 = all
+    int32_t h2o_depth = 0;
 
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;

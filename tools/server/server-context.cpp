@@ -408,6 +408,8 @@ struct server_slot {
     // h2o: decision prompts, position of a context checkpoint to take at the shared prefix, -1 if none
     int32_t decision_ckpt_pos = -1;
     int32_t decision_ckpt_pos2 = -1; // a second one, after the first
+    // h2o: depth at which the slot's cached state was computed
+    int32_t h2o_depth_cached = 0;
 
     // sampling
     json json_schema;
@@ -578,6 +580,7 @@ struct server_slot {
         }
 
         return task->type == other_slot.task->type
+            && task->h2o_depth == other_slot.task->h2o_depth
             && inp_embd.size() == other_slot.inp_embd.size()
             && are_lora_equal(lora, other_slot.lora);
     }
@@ -3640,6 +3643,7 @@ private:
             }
 
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+            llama_set_n_layer_exec(ctx_tgt, slot_batched->task ? slot_batched->task->h2o_depth : 0);
         }
 
         int32_t off_next = 0;
@@ -4052,6 +4056,15 @@ private:
                         // keep track how many tokens we can reuse from the previous state
                         int n_past = 0;
                         int h2o_n_shared_prev = 0; // h2o: tokens shared with the slot's previous prompt
+
+                        // h2o: the cached state of another depth is not valid at this one (its upper layers are stale or missing)
+                        if (slot.h2o_depth_cached != slot.task->h2o_depth) {
+                            SLT_INF(slot, "depth %d -> %d, dropping the cached prompt (%d tokens)\n", slot.h2o_depth_cached, slot.task->h2o_depth, (int) slot.prompt.tokens.size());
+                            slot.prompt.tokens.clear();
+                            slot.prompt.checkpoints.clear();
+                            llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, -1, -1);
+                            slot.h2o_depth_cached = slot.task->h2o_depth;
+                        }
 
                         // empty prompt passed -> release the slot and send empty response
                         if (input_tokens.empty()) {
@@ -6608,6 +6621,20 @@ void server_routes::init_routes() {
                             h2o_dump.push_back(json{{"q", question.id}, {"variant", variant}, {"tokens", task.tokens.get_text_tokens()}, {"labels", task.decision.labels}});
                         }
                         tasks.push_back(std::move(task));
+                    }
+                }
+            }
+            // h2o: per-request depth (elastic exit), 0 = all layers
+            {
+                static const int32_t depth_env = getenv("LLAMA_DECISION_DEPTH") ? atoi(getenv("LLAMA_DECISION_DEPTH")) : 0;
+                const int32_t depth = json_value(body, "depth", depth_env);
+                if (depth < 0) {
+                    throw std::invalid_argument("\"depth\" must be >= 0");
+                }
+                for (auto & t : tasks) {
+                    t.h2o_depth = depth;
+                    for (auto & c : t.child_tasks) {
+                        c.h2o_depth = depth;
                     }
                 }
             }

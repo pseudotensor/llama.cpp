@@ -1765,7 +1765,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     ubatch           (params.ubatch),
     prec_policy      (model.prec_policy),
     n_embd           (hparams.n_embd),
-    n_layer          (hparams.n_layer()),
+    n_layer          (params.cparams.n_layer_exec > 0 && params.cparams.n_layer_exec < (int32_t) hparams.n_layer() ? params.cparams.n_layer_exec : hparams.n_layer()),
     n_layer_nextn    (hparams.n_layer_nextn),
     n_rot            (hparams.n_rot()),
     n_ctx            (cparams.n_ctx),

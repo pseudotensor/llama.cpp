@@ -1707,6 +1707,21 @@ bool llama_context::supports_state_row() const {
     return false;
 }
 
+void llama_context::set_n_layer_exec(int32_t n) {
+    if (n < 0) {
+        n = 0;
+    }
+    if (cparams.n_layer_exec != n) {
+        LLAMA_LOG_DEBUG("%s: n_layer_exec = %d\n", __func__, n);
+        // the graph depends on it: do not reuse a graph built for another depth
+        for (auto & res : gf_res_prev) {
+            res->reset();
+        }
+        gf_res_prev_active = nullptr;
+    }
+    cparams.n_layer_exec = n;
+}
+
 void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
@@ -4820,6 +4835,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_set_n_layer_exec(llama_context * ctx, int32_t n_layer) {
+    ctx->set_n_layer_exec(n_layer);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
