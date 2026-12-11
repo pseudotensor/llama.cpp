@@ -18,6 +18,10 @@
 
 #include "repack.h"
 
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Woverlength-strings"
 #endif
@@ -4925,6 +4929,183 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
     }
 };
 
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+// ---- h2o: Q8_0 x Q8_0 with 16-row interleaved unsigned weights (AVX512-VNNI) ----
+static bool h2o_q8r16_enabled() {
+    static const bool v = [] { const char * e = getenv("GGML_H2O_Q8R16"); return !(e && e[0] == '0'); }();
+    return v;
+}
+
+struct h2o_q8_act_block { float d; int32_t bias; int8_t qs[QK8_0]; }; // bias = 128 * sum(qs)
+static_assert(sizeof(h2o_q8_act_block) == 40, "h2o_q8_act_block size");
+
+static constexpr int64_t H2O_R16 = 16;
+static constexpr size_t  H2O_R16_BLOCK = H2O_R16 * sizeof(block_q8_0); // 16 fp16 scales + 16*32 u8 = 544 bytes
+
+static void h2o_q8_quantize_row(const float * GGML_RESTRICT x, h2o_q8_act_block * GGML_RESTRICT y, int64_t nb) {
+    for (int64_t b = 0; b < nb; b++) {
+        const __m512 v0 = _mm512_loadu_ps(x + b * QK8_0);
+        const __m512 v1 = _mm512_loadu_ps(x + b * QK8_0 + 16);
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1)));
+        const float d  = amax / 127.f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        const __m512 vid = _mm512_set1_ps(id);
+        const __m512i i0 = _mm512_cvtps_epi32(_mm512_roundscale_ps(_mm512_mul_ps(v0, vid), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m512i i1 = _mm512_cvtps_epi32(_mm512_roundscale_ps(_mm512_mul_ps(v1, vid), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        _mm_storeu_si128((__m128i *) y[b].qs,        _mm512_cvtsepi32_epi8(i0));
+        _mm_storeu_si128((__m128i *) (y[b].qs + 16), _mm512_cvtsepi32_epi8(i1));
+        y[b].bias = 128 * _mm512_reduce_add_epi32(_mm512_add_epi32(i0, i1));
+        y[b].d    = GGML_CPU_FP16_TO_FP32(GGML_CPU_FP32_TO_FP16(d)); // the activation scale is fp16, as in Q8_0
+    }
+}
+
+template <int NC>
+static inline void h2o_q8r16_tile(int64_t nb, const uint8_t * GGML_RESTRICT w, const h2o_q8_act_block * const * a, float * const * out) {
+    __m512 acc[NC];
+    for (int c = 0; c < NC; c++) {
+        acc[c] = _mm512_setzero_ps();
+    }
+    for (int64_t b = 0; b < nb; b++) {
+        const uint8_t * o = w + b * H2O_R16_BLOCK;
+        const __m512 dw = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) o));
+        __m512i W[8];
+        for (int g = 0; g < 8; g++) {
+            W[g] = _mm512_loadu_si512((const void *) (o + 32 + g * 64));
+        }
+        for (int c = 0; c < NC; c++) {
+            const h2o_q8_act_block * ab = a[c] + b;
+            const int32_t * aq = (const int32_t *) ab->qs;
+            __m512i sum = _mm512_set1_epi32(-ab->bias);
+            for (int g = 0; g < 8; g++) {
+                sum = _mm512_dpbusd_epi32(sum, W[g], _mm512_set1_epi32(aq[g]));
+            }
+            acc[c] = _mm512_fmadd_ps(_mm512_mul_ps(dw, _mm512_set1_ps(ab->d)), _mm512_cvtepi32_ps(sum), acc[c]);
+        }
+    }
+    for (int c = 0; c < NC; c++) {
+        _mm512_storeu_ps(out[c], acc[c]);
+    }
+}
+
+class q8_0_r16_traits : public tensor_traits_base {
+    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+        if (op->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+        size = (size_t) (op->src[1]->ne[0] / QK8_0) * sizeof(h2o_q8_act_block) * ggml_nrows(op->src[1]);
+        return true;
+    }
+
+    bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+        if (op->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+        forward_mul_mat(params, op);
+        return true;
+    }
+
+    void forward_mul_mat(ggml_compute_params * params, ggml_tensor * op) {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        ggml_tensor *       dst  = op;
+
+        GGML_TENSOR_BINARY_OP_LOCALS
+
+        const int ith = params->ith;
+        const int nth = params->nth;
+
+        GGML_ASSERT(src1->type == GGML_TYPE_F32);
+        GGML_ASSERT(ne02 == 1 && ne03 == 1);
+        GGML_ASSERT(ne0 == ne01 && nb0 == sizeof(float));
+        GGML_ASSERT(ne00 % QK8_0 == 0 && ne01 % H2O_R16 == 0);
+
+        const int64_t nb  = ne00 / QK8_0;
+        const int64_t nr1 = ne11 * ne12 * ne13;
+        h2o_q8_act_block * act = (h2o_q8_act_block *) params->wdata;
+
+        for (int64_t i = ith; i < nr1; i += nth) {
+            const int64_t i11 = i % ne11, i12 = (i / ne11) % ne12, i13 = i / (ne11 * ne12);
+            h2o_q8_quantize_row((const float *) ((const char *) src1->data + i11 * nb11 + i12 * nb12 + i13 * nb13), act + i * nb, nb);
+        }
+
+        const int64_t nrg = ne01 / H2O_R16;
+        const int64_t rg_per_chunk = std::max<int64_t>(1, std::min<int64_t>(4, nrg / nth));
+        const int64_t nchunk = (nrg + rg_per_chunk - 1) / rg_per_chunk;
+
+        if (ith == 0) {
+            ggml_threadpool_chunk_set(params->threadpool, nth);
+        }
+        ggml_barrier(params->threadpool);
+
+        const uint8_t * w0 = (const uint8_t *) src0->data;
+        int current_chunk = ith;
+        while (current_chunk < nchunk) {
+            const int64_t rg0 = current_chunk * rg_per_chunk;
+            const int64_t rg1 = std::min(nrg, rg0 + rg_per_chunk);
+            for (int64_t c0 = 0; c0 < nr1; c0 += 8) {
+                const int nc = (int) std::min<int64_t>(8, nr1 - c0);
+                const h2o_q8_act_block * a[8];
+                char * drow[8];
+                for (int c = 0; c < nc; c++) {
+                    const int64_t i = c0 + c;
+                    const int64_t i11 = i % ne11, i12 = (i / ne11) % ne12, i13 = i / (ne11 * ne12);
+                    a[c] = act + i * nb;
+                    drow[c] = (char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3;
+                }
+                for (int64_t rg = rg0; rg < rg1; rg++) {
+                    const uint8_t * w = w0 + rg * nb * H2O_R16_BLOCK;
+                    float * out[8];
+                    for (int c = 0; c < nc; c++) {
+                        out[c] = (float *) drow[c] + rg * H2O_R16;
+                    }
+                    switch (nc) {
+                        case 8: h2o_q8r16_tile<8>(nb, w, a, out); break;
+                        case 7: h2o_q8r16_tile<7>(nb, w, a, out); break;
+                        case 6: h2o_q8r16_tile<6>(nb, w, a, out); break;
+                        case 5: h2o_q8r16_tile<5>(nb, w, a, out); break;
+                        case 4: h2o_q8r16_tile<4>(nb, w, a, out); break;
+                        case 3: h2o_q8r16_tile<3>(nb, w, a, out); break;
+                        case 2: h2o_q8r16_tile<2>(nb, w, a, out); break;
+                        default: h2o_q8r16_tile<1>(nb, w, a, out); break;
+                    }
+                }
+            }
+            current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
+        }
+    }
+
+    int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
+        GGML_ASSERT(t->type == GGML_TYPE_Q8_0);
+        const int64_t nb = t->ne[0] / QK8_0;
+        const int64_t nrows = ggml_nrows(t);
+        if (t->ne[0] % QK8_0 != 0 || nrows % H2O_R16 != 0 || data_size != (size_t) nrows * nb * sizeof(block_q8_0)) {
+            return -1;
+        }
+        GGML_LOG_DEBUG("%s: repack tensor %s with q8_0 r16 (h2o)\n", __func__, t->name);
+        const block_q8_0 * src = (const block_q8_0 *) data;
+        uint8_t * dst = (uint8_t *) t->data;
+        for (int64_t rg = 0; rg < nrows / H2O_R16; rg++) {
+            for (int64_t b = 0; b < nb; b++) {
+                uint8_t * o = dst + (rg * nb + b) * H2O_R16_BLOCK;
+                ggml_half * d = (ggml_half *) o;
+                uint8_t * q = o + H2O_R16 * sizeof(ggml_half);
+                for (int r = 0; r < H2O_R16; r++) {
+                    const block_q8_0 & x = src[(rg * H2O_R16 + r) * nb + b];
+                    d[r] = x.d;
+                    for (int g = 0; g < 8; g++) {
+                        for (int j = 0; j < 4; j++) {
+                            q[g * 64 + r * 4 + j] = (uint8_t) ((int) x.qs[g * 4 + j] + 128);
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+};
+#endif // AVX512 VNNI
+
 }  // namespace ggml::cpu::repack
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
@@ -5117,6 +5298,12 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             }
         }
     } else if (cur->type == GGML_TYPE_Q8_0) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+        static const ggml::cpu::repack::q8_0_r16_traits h2o_q8_0_r16;
+        if (ggml::cpu::repack::h2o_q8r16_enabled() && ggml_n_dims(cur) == 2 && cur->ne[0] % QK8_0 == 0 && cur->ne[1] % 16 == 0) {
+            return &h2o_q8_0_r16;
+        }
+#endif
         if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
             if (cur->ne[1] % 4 == 0) {
                 return &q8_0_4x8_q8_0;
