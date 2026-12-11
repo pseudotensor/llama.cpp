@@ -116,6 +116,25 @@ static void simd_gemm(
     static constexpr int KN = GGML_F32_EPR;
 
     int64_t ii = 0;
+#if defined(__AVX512F__)
+    static const bool h2o_rm6 = !(getenv("GGML_H2O_SIMD_RM6") && atoi(getenv("GGML_H2O_SIMD_RM6")) == 0);
+    if (h2o_rm6) {
+        for (; ii + 6 <= M; ii += 6) {
+            int64_t jj = 0;
+            for (; jj + 4 * KN <= N; jj += 4 * KN) {
+                simd_gemm_ukernel<6, 4>(C + jj, A, B + jj, K, N);
+            }
+            for (; jj + KN <= N; jj += KN) {
+                simd_gemm_ukernel<6, 1>(C + jj, A, B + jj, K, N);
+            }
+            if (jj < N) {
+                simd_gemm_ukernel_tail<6>(C + jj, A, B + jj, K, N, N - jj);
+            }
+            A += 6 * K;
+            C += 6 * N;
+        }
+    }
+#endif
     for (; ii + GEMM_RM <= M; ii += GEMM_RM) {
         int64_t jj = 0;
         for (; jj + GEMM_RN * KN <= N; jj += GEMM_RN * KN) {
