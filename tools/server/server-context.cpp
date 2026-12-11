@@ -4613,8 +4613,10 @@ private:
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                     } else if (slot.decision_ckpt_pos > 0 && n_tokens_start == slot.decision_ckpt_pos && pos_min >= 0 && !has_mtmd) {
-                        // h2o: decision prefix checkpoint
-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                        // h2o: decision prefix checkpoint (LLAMA_DECISION_SPLIT_ONLY=1: split the batch only, debug)
+                        if (getenv("LLAMA_DECISION_SPLIT_ONLY") == nullptr) {
+                            create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                        }
                         slot.decision_ckpt_pos  = slot.decision_ckpt_pos2;
                         slot.decision_ckpt_pos2 = -1;
                     }
@@ -6579,6 +6581,7 @@ void server_routes::init_routes() {
 
         // one task per variant of each question, or one task for all the questions, or per packed set
         const bool is_packed = decision.is_joint() || set_size > 0;
+        std::vector<json> h2o_dump; // H2O_DUMP_DECISION
         auto & rd = res->rd;
         {
             std::vector<server_task> tasks;
@@ -6601,6 +6604,9 @@ void server_routes::init_routes() {
                         server_task task = server_task(SERVER_TASK_TYPE_DECISION);
                         task.id = rd.get_new_id();
                         decision.fill_task(state, questions, question, variant, files, ctx_server.mctx, ctx_server.init_opt, task);
+                        if (getenv("H2O_DUMP_DECISION") != nullptr) {
+                            h2o_dump.push_back(json{{"q", question.id}, {"variant", variant}, {"tokens", task.tokens.get_text_tokens()}, {"labels", task.decision.labels}});
+                        }
                         tasks.push_back(std::move(task));
                     }
                 }
@@ -6652,10 +6658,25 @@ void server_routes::init_routes() {
                 GGML_ASSERT(result != nullptr);
                 scores.push_back(result->scores);
                 n_tokens += result->n_tokens;
+                if (!h2o_dump.empty() && i_result - 1 < h2o_dump.size()) {
+                    h2o_dump[i_result - 1]["scores"] = result->scores;
+                }
             }
             answers[question.id] = decision.format_answer(question, scores, !files.empty());
         }
 
+        if (!h2o_dump.empty()) {
+            static std::mutex h2o_dump_mtx;
+            std::lock_guard<std::mutex> lock(h2o_dump_mtx);
+            FILE * fp = fopen(getenv("H2O_DUMP_DECISION"), "a");
+            if (fp) {
+                for (const auto & d : h2o_dump) {
+                    json o = d; o["answers"] = answers;
+                    fprintf(fp, "%s\n", o.dump().c_str());
+                }
+                fclose(fp);
+            }
+        }
         res->ok(json{
             {"model",   meta->model_name},
             {"answers", answers},
