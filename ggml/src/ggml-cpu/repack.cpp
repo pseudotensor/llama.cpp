@@ -4978,7 +4978,7 @@ static void h2o_act_quantize_row(const float * GGML_RESTRICT x, h2o_act_block * 
 }
 
 template <bool OFF, bool HALF, int NC>
-static inline void h2o_r16_tile(int64_t nb, const uint8_t * GGML_RESTRICT w, const h2o_act_block * const * a, float * const * out) {
+static inline void h2o_r16_tile(int64_t nb, const uint8_t * GGML_RESTRICT w, const h2o_act_block * const * a, float * const * out, bool accum) {
     using L = h2o_r16_layout<OFF, HALF>;
     __m512 acc[NC];
     for (int c = 0; c < NC; c++) {
@@ -5021,7 +5021,48 @@ static inline void h2o_r16_tile(int64_t nb, const uint8_t * GGML_RESTRICT w, con
         }
     }
     for (int c = 0; c < NC; c++) {
-        _mm512_storeu_ps(out[c], acc[c]);
+        _mm512_storeu_ps(out[c], accum ? _mm512_add_ps(acc[c], _mm512_loadu_ps(out[c])) : acc[c]);
+    }
+}
+
+
+// 32 rows (two consecutive row groups, plain layout) x NC tokens; weights loaded per 4-byte group, broadcast shared
+template <int NC>
+static inline void h2o_r16_tile2(int64_t nb, const uint8_t * GGML_RESTRICT w0, const uint8_t * GGML_RESTRICT w1,
+                                 const h2o_act_block * const * a, float * const * out0, float * const * out1, bool accum) {
+    using L = h2o_r16_layout<false, false>;
+    __m512 f0[NC], f1[NC];
+    for (int c = 0; c < NC; c++) {
+        f0[c] = _mm512_setzero_ps(); f1[c] = _mm512_setzero_ps();
+    }
+    for (int64_t b = 0; b < nb; b++) {
+        const uint8_t * o0 = w0 + b * L::bytes;
+        const uint8_t * o1 = w1 + b * L::bytes;
+        __m512i i0[NC], i1[NC];
+        for (int c = 0; c < NC; c++) {
+            const __m512i bias = _mm512_set1_epi32(-a[c][b].bias);
+            i0[c] = bias; i1[c] = bias;
+        }
+        for (int g = 0; g < 8; g++) {
+            const __m512i W0 = _mm512_loadu_si512((const void *) (o0 + L::off_q + g * 64));
+            const __m512i W1 = _mm512_loadu_si512((const void *) (o1 + L::off_q + g * 64));
+            for (int c = 0; c < NC; c++) {
+                const __m512i av = _mm512_set1_epi32(((const int32_t *) a[c][b].qs)[g]);
+                i0[c] = _mm512_dpbusd_epi32(i0[c], W0, av);
+                i1[c] = _mm512_dpbusd_epi32(i1[c], W1, av);
+            }
+        }
+        const __m512 s0 = _mm512_loadu_ps((const float *) o0);
+        const __m512 s1 = _mm512_loadu_ps((const float *) o1);
+        for (int c = 0; c < NC; c++) {
+            const __m512 vd = _mm512_set1_ps(a[c][b].d);
+            f0[c] = _mm512_fmadd_ps(_mm512_mul_ps(s0, vd), _mm512_cvtepi32_ps(i0[c]), f0[c]);
+            f1[c] = _mm512_fmadd_ps(_mm512_mul_ps(s1, vd), _mm512_cvtepi32_ps(i1[c]), f1[c]);
+        }
+    }
+    for (int c = 0; c < NC; c++) {
+        _mm512_storeu_ps(out0[c], accum ? _mm512_add_ps(f0[c], _mm512_loadu_ps(out0[c])) : f0[c]);
+        _mm512_storeu_ps(out1[c], accum ? _mm512_add_ps(f1[c], _mm512_loadu_ps(out1[c])) : f1[c]);
     }
 }
 
@@ -5126,7 +5167,11 @@ template <bool OFF, bool HALF> class h2o_r16_traits : public tensor_traits_base 
         }
 
         const int64_t nrg = ne01 / H2O_R16;
-        const int64_t rg_per_chunk = std::max<int64_t>(1, std::min<int64_t>(4, nrg / nth));
+        static const int64_t h2o_rg_env = getenv("GGML_H2O_R16_RG") ? atoi(getenv("GGML_H2O_R16_RG")) : 0;
+        static const int     h2o_tt     = getenv("GGML_H2O_R16_TT") && atoi(getenv("GGML_H2O_R16_TT")) == 16 ? 16 : 8;
+        static const int64_t h2o_kb     = getenv("GGML_H2O_R16_KB") ? atoi(getenv("GGML_H2O_R16_KB")) : 0;
+        const int64_t KB = h2o_kb > 0 ? std::min<int64_t>(h2o_kb, nb) : nb;
+        const int64_t rg_per_chunk = h2o_rg_env > 0 ? h2o_rg_env : std::max<int64_t>(1, std::min<int64_t>(4, nrg / nth));
         const int64_t nchunk = (nrg + rg_per_chunk - 1) / rg_per_chunk;
 
         if (ith == 0) {
@@ -5139,33 +5184,68 @@ template <bool OFF, bool HALF> class h2o_r16_traits : public tensor_traits_base 
         while (current_chunk < nchunk) {
             const int64_t rg0 = current_chunk * rg_per_chunk;
             const int64_t rg1 = std::min(nrg, rg0 + rg_per_chunk);
-            for (int64_t c0 = 0; c0 < nr1; c0 += 8) {
-                const int nc = (int) std::min<int64_t>(8, nr1 - c0);
-                const h2o_act_block * a[8];
-                char * drow[8];
+            for (int64_t kc = 0; kc < nb; kc += KB) {
+            const int64_t kn = std::min<int64_t>(KB, nb - kc);
+            for (int64_t c0 = 0; c0 < nr1; c0 += h2o_tt) {
+                const int nc = (int) std::min<int64_t>(h2o_tt, nr1 - c0);
+                const h2o_act_block * a[16];
+                char * drow[16];
                 for (int c = 0; c < nc; c++) {
                     const int64_t i = c0 + c;
                     const int64_t i11 = i % ne11, i12 = (i / ne11) % ne12, i13 = i / (ne11 * ne12);
-                    a[c] = act + i * nb;
+                    a[c] = act + i * nb + kc;
                     drow[c] = (char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3;
                 }
-                for (int64_t rg = rg0; rg < rg1; rg++) {
-                    const uint8_t * w = w0 + rg * nb * L::bytes;
-                    float * out[8];
+                static const bool h2o_2rg = !(getenv("GGML_H2O_R16_2RG") && atoi(getenv("GGML_H2O_R16_2RG")) == 0);
+                int64_t rg_start = rg0;
+                if (!OFF && !HALF && h2o_2rg) {
+                    for (; rg_start + 2 <= rg1; rg_start += 2) {
+                        const uint8_t * wa = w0 + (rg_start * nb + kc) * L::bytes;
+                        const uint8_t * wb = w0 + ((rg_start + 1) * nb + kc) * L::bytes;
+                        for (int c6 = 0; c6 < nc; c6 += 6) {
+                            const int n6 = std::min(6, nc - c6);
+                            float * oa[6]; float * ob[6];
+                            for (int c = 0; c < n6; c++) {
+                                oa[c] = (float *) drow[c6 + c] + rg_start * H2O_R16;
+                                ob[c] = (float *) drow[c6 + c] + (rg_start + 1) * H2O_R16;
+                            }
+                            switch (n6) {
+                                case 6: h2o_r16_tile2<6>(kn, wa, wb, a + c6, oa, ob, kc > 0); break;
+                                case 5: h2o_r16_tile2<5>(kn, wa, wb, a + c6, oa, ob, kc > 0); break;
+                                case 4: h2o_r16_tile2<4>(kn, wa, wb, a + c6, oa, ob, kc > 0); break;
+                                case 3: h2o_r16_tile2<3>(kn, wa, wb, a + c6, oa, ob, kc > 0); break;
+                                case 2: h2o_r16_tile2<2>(kn, wa, wb, a + c6, oa, ob, kc > 0); break;
+                                default: h2o_r16_tile2<1>(kn, wa, wb, a + c6, oa, ob, kc > 0); break;
+                            }
+                        }
+                    }
+                }
+                for (int64_t rg = rg_start; rg < rg1; rg++) {
+                    const uint8_t * w = w0 + (rg * nb + kc) * L::bytes;
+                    float * out[16];
                     for (int c = 0; c < nc; c++) {
                         out[c] = (float *) drow[c] + rg * H2O_R16;
                     }
                     switch (nc) {
-                        case 8: h2o_r16_tile<OFF, HALF, 8>(nb, w, a, out); break;
-                        case 7: h2o_r16_tile<OFF, HALF, 7>(nb, w, a, out); break;
-                        case 6: h2o_r16_tile<OFF, HALF, 6>(nb, w, a, out); break;
-                        case 5: h2o_r16_tile<OFF, HALF, 5>(nb, w, a, out); break;
-                        case 4: h2o_r16_tile<OFF, HALF, 4>(nb, w, a, out); break;
-                        case 3: h2o_r16_tile<OFF, HALF, 3>(nb, w, a, out); break;
-                        case 2: h2o_r16_tile<OFF, HALF, 2>(nb, w, a, out); break;
-                        default: h2o_r16_tile<OFF, HALF, 1>(nb, w, a, out); break;
+                        case 16: h2o_r16_tile<OFF, HALF, 16>(kn, w, a, out, kc > 0); break;
+                        case 15: h2o_r16_tile<OFF, HALF, 15>(kn, w, a, out, kc > 0); break;
+                        case 14: h2o_r16_tile<OFF, HALF, 14>(kn, w, a, out, kc > 0); break;
+                        case 13: h2o_r16_tile<OFF, HALF, 13>(kn, w, a, out, kc > 0); break;
+                        case 12: h2o_r16_tile<OFF, HALF, 12>(kn, w, a, out, kc > 0); break;
+                        case 11: h2o_r16_tile<OFF, HALF, 11>(kn, w, a, out, kc > 0); break;
+                        case 10: h2o_r16_tile<OFF, HALF, 10>(kn, w, a, out, kc > 0); break;
+                        case 9: h2o_r16_tile<OFF, HALF, 9>(kn, w, a, out, kc > 0); break;
+                        case 8: h2o_r16_tile<OFF, HALF, 8>(kn, w, a, out, kc > 0); break;
+                        case 7: h2o_r16_tile<OFF, HALF, 7>(kn, w, a, out, kc > 0); break;
+                        case 6: h2o_r16_tile<OFF, HALF, 6>(kn, w, a, out, kc > 0); break;
+                        case 5: h2o_r16_tile<OFF, HALF, 5>(kn, w, a, out, kc > 0); break;
+                        case 4: h2o_r16_tile<OFF, HALF, 4>(kn, w, a, out, kc > 0); break;
+                        case 3: h2o_r16_tile<OFF, HALF, 3>(kn, w, a, out, kc > 0); break;
+                        case 2: h2o_r16_tile<OFF, HALF, 2>(kn, w, a, out, kc > 0); break;
+                        default: h2o_r16_tile<OFF, HALF, 1>(kn, w, a, out, kc > 0); break;
                     }
                 }
+            }
             }
             current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
         }
