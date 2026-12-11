@@ -3155,6 +3155,13 @@ struct ggml_cplan ggml_graph_plan(
                         size_t n_chunks = n_tasks;
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
+                        // h2o: per-thread scratch with cache-line padding, then K/V packed once in f32 (tiled path)
+                        if (node->src[0]->ne[1] >= GGML_FA_TILE_Q) {
+                            const int64_t npad = ((node->src[1]->ne[1] + GGML_FA_TILE_KV - 1) / GGML_FA_TILE_KV) * GGML_FA_TILE_KV;
+                            prefill = sizeof(float)*((GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK + CACHE_LINE_SIZE_F32)*n_tasks
+                                    + npad*DK*node->src[1]->ne[2]*node->src[1]->ne[3] + npad*DV*node->src[2]->ne[2]*node->src[2]->ne[3]);
+                        }
+
                         cur += MAX(prefill, decode);
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:

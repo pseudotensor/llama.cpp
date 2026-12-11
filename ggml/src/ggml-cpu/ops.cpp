@@ -9206,7 +9206,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 static void ggml_compute_forward_flash_attn_ext_tiled(
         const ggml_compute_params * params,
         ggml_tensor * dst,
-        int ir0, int ir1) {
+        int ir0, int ir1, const float * Kp = nullptr, const float * Vp = nullptr) {
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
@@ -9368,7 +9368,21 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                     const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
                     const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
                     const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
-                    for (int tk = 0; tk < kv_tile; tk++) {
+                    int tk0 = 0;
+#if defined(__AVX512F__)
+                    if (!bias_row) {
+                        const __m512 vsl  = _mm512_set1_ps(slope);
+                        const __m512 ninf = _mm512_set1_ps(-INFINITY);
+                        for (; tk0 + 16 <= kv_tile; tk0 += 16) {
+                            const __m512 mv = _mm512_mul_ps(vsl, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (mp_row + ic + tk0))));
+                            _mm512_storeu_ps(mask32 + tq * KV_TILE_SZ + tk0, mv);
+                            if (_mm512_cmp_ps_mask(mv, ninf, _CMP_NEQ_UQ)) {
+                                can_skip = false;
+                            }
+                        }
+                    }
+#endif
+                    for (int tk = tk0; tk < kv_tile; tk++) {
                         float m = GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
                         if (bias_row) {
                             GGML_ASSERT(bins[ic + tk] >= 0 && bins[ic + tk] < n_bins);
@@ -9390,6 +9404,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
             }
 
+            const int64_t h2o_ntile = (nek1 + KV_TILE_SZ - 1) / KV_TILE_SZ;
+            const float * K_use = K_f32;
+            if (Kp) {
+                K_use = Kp + (((int64_t) ik3 * nek2 + ik2) * h2o_ntile + ic / KV_TILE_SZ) * DK * KV_TILE_SZ;
+            } else
             // Pack K tile transposed: K_f32[dk][kv] so KV_TILE is contiguous (SIMD dim)
             // Zero-pad the last tile so the GEMM always operates on KV_TILE_SZ columns
             for (int tk = 0; tk < kv_tile; tk++) {
@@ -9407,7 +9426,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
             }
             memset(KQ, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(float));
-            simd_gemm(KQ, (const float *)Q_q, K_f32, Q_TILE_SZ, DK, KV_TILE_SZ);
+            simd_gemm(KQ, (const float *)Q_q, K_use, Q_TILE_SZ, DK, KV_TILE_SZ);
             ggml_vec_scale_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, scale);
 
             if (logit_softcap != 0.0f) {
@@ -9456,6 +9475,10 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             }
 
             // V accumulation: VKQ32 += softmax(KQ) * V
+            const float * V_use = V32;
+            if (Vp) {
+                V_use = Vp + (((int64_t) iv3 * nev2 + iv2) * h2o_ntile * KV_TILE_SZ + ic) * DV;
+            } else
             // Pack V tile to contiguous F32, zero-padded
             for (int tk = 0; tk < kv_tile; tk++) {
                 const char * v_data = (const char *)v->data + kv_row(ic + tk)*nbv1 + iv2*nbv2 + iv3*nbv3;
@@ -9470,7 +9493,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                     memset(KQ + tq * KV_TILE_SZ, 0, KV_TILE_SZ * sizeof(float));
                 }
             }
-            simd_gemm(VKQ32, KQ, V32, Q_TILE_SZ, KV_TILE_SZ, DV);
+            simd_gemm(VKQ32, KQ, V_use, Q_TILE_SZ, KV_TILE_SZ, DV);
         }
 
         // sinks (apply only to valid rows in the tile)
@@ -9685,6 +9708,65 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             nchunk = nth;
         }
 
+        // h2o: convert and pack K/V once for all Q tiles and query heads (tiled path)
+        const float * h2o_Kp = nullptr;
+        const float * h2o_Vp = nullptr;
+        {
+            static const bool h2o_nopack = getenv("GGML_H2O_FA_NOPACK") && atoi(getenv("GGML_H2O_FA_NOPACK")) == 1;
+            constexpr int64_t QT  = ggml_fa_tile_config::Q;
+            constexpr int64_t KVT = ggml_fa_tile_config::KV;
+            const bool tiled = !use_ref && q->type == GGML_TYPE_F32 && kv_is_f32_or_f16 && k->type == v->type && neq1 >= QT;
+            if (tiled && !kv_rows && !h2o_nopack) {
+                const int64_t ntile = (nek1 + KVT - 1) / KVT;
+                const int64_t npad  = ntile * KVT;
+                float * Kp = (float *) params->wdata + nth * (QT*DK + 2*QT*KVT + QT*DV + KVT*DV + KVT*DK + CACHE_LINE_SIZE_F32);
+                float * Vp = Kp + npad * DK * nek2 * nek3;
+                float tmp[1024];
+                GGML_ASSERT(DK <= 1024 && DV <= 1024);
+                const int64_t nku = nek2 * nek3 * ntile;
+                for (int64_t u = ith; u < nku; u += nth) {
+                    const int64_t hh = u / ntile, t = u % ntile;
+                    const int64_t i2 = hh % nek2, i3 = hh / nek2;
+                    float * kt = Kp + (hh * ntile + t) * DK * KVT;
+                    for (int64_t tk = 0; tk < KVT; tk++) {
+                        const int64_t row = t * KVT + tk;
+                        if (row < nek1) {
+                            const char * kd = (const char *) k->data + row*nbk1 + i2*nbk2 + i3*nbk3;
+                            if (k->type == GGML_TYPE_F16) {
+                                ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) kd, tmp, DK);
+                            } else {
+                                memcpy(tmp, kd, DK * sizeof(float));
+                            }
+                            for (int64_t dk = 0; dk < DK; dk++) kt[dk * KVT + tk] = tmp[dk];
+                        } else {
+                            for (int64_t dk = 0; dk < DK; dk++) kt[dk * KVT + tk] = 0.0f;
+                        }
+                    }
+                }
+                const int64_t nvu = nev2 * nev3 * ntile;
+                for (int64_t u = ith; u < nvu; u += nth) {
+                    const int64_t hh = u / ntile, t = u % ntile;
+                    const int64_t i2 = hh % nev2, i3 = hh / nev2;
+                    for (int64_t tk = 0; tk < KVT; tk++) {
+                        const int64_t row = t * KVT + tk;
+                        float * vr = Vp + (hh * npad + row) * DV;
+                        if (row < nev1) {
+                            const char * vd = (const char *) v->data + row*nbv1 + i2*nbv2 + i3*nbv3;
+                            if (v->type == GGML_TYPE_F16) {
+                                ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) vd, vr, DV);
+                            } else {
+                                memcpy(vr, vd, DV * sizeof(float));
+                            }
+                        } else {
+                            memset(vr, 0, DV * sizeof(float));
+                        }
+                    }
+                }
+                h2o_Kp = Kp;
+                h2o_Vp = Vp;
+            }
+        }
+
         if (ith == 0) {
             ggml_threadpool_chunk_set(params->threadpool, nth);
         }
@@ -9714,7 +9796,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             const int64_t ir1 = MIN(ir0 + dr, nr);
 
             if (use_tiled) {
-                ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);
+                ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1, h2o_Kp, h2o_Vp);
             } else {
                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0);
             }
